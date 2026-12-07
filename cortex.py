@@ -60,7 +60,7 @@ from chatterbox import ChatterboxTTS, ChatterboxMultilingualTTS
 # Configuration
 OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 ID = 0
-API_KEY_NAME = "X-API-Key"
+API_KEY_NAME = "API-Key"
 EXPECTED_API_KEY = os.getenv("API_KEY")
 
 
