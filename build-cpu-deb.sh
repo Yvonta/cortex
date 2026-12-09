@@ -2,7 +2,7 @@
 set -euo pipefail
 
 PKG_NAME="yvonta-cortex-cpu"
-PKG_VERSION="${1:-0.0.1}"
+PKG_VERSION="${1:-0.0.2}"
 PKG_ARCH="amd64"
 MAINTAINER="Dirk Jan Buter <hello@yvonta.com>"
 DESCRIPTION="Yvonta Cortex API service - CPU build (FastAPI, Whisper, Chatterbox TTS, Ollama proxy)"
