@@ -7,6 +7,10 @@ PKG_ARCH="amd64"
 MAINTAINER="Dirk Jan Buter <hello@yvonta.com>"
 DESCRIPTION="Yvonta Cortex API service - CPU build (FastAPI, Whisper, Chatterbox TTS, Ollama proxy)"
 
+# Chatterbox is developed and tested on Python 3.11. The package installs its
+# own interpreter via uv so it no longer depends on the distro's python3.
+PYTHON_VERSION="3.11"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK_DIR="$(mktemp -d)"
 PKG_ROOT="${WORK_DIR}/${PKG_NAME}_${PKG_VERSION}_${PKG_ARCH}"
@@ -50,6 +54,11 @@ export OLLAMA_BASE_URL="\${OLLAMA_BASE_URL:-http://127.0.0.1:11434}"
 export CUDA_VISIBLE_DEVICES="\${CUDA_VISIBLE_DEVICES:-}"
 export TORCH_DEVICE="\${TORCH_DEVICE:-cpu}"
 export HOME="\${HOME:-/opt/${PKG_NAME}}"
+export HF_HOME="\${HF_HOME:-/opt/${PKG_NAME}/hf-cache}"
+# Run fully offline: models are pre-downloaded in postinst. Set to 0 in
+# /etc/default/${PKG_NAME} to allow downloads again.
+export HF_HUB_OFFLINE="\${HF_HUB_OFFLINE:-1}"
+export TRANSFORMERS_OFFLINE="\${TRANSFORMERS_OFFLINE:-1}"
 
 VENV_BIN="/opt/${PKG_NAME}/venv/bin"
 cd "/opt/${PKG_NAME}/app"
@@ -62,15 +71,6 @@ if [[ "\${OLLAMA_BASE_URL}" == "http://127.0.0.1:11434" || "\${OLLAMA_BASE_URL}"
                 sleep 1
             done
         fi
-    fi
-
-    if command -v ollama >/dev/null 2>&1; then
-        for model in "gemma2:2b" "gemma4:e2b"; do
-            if ! ollama list 2>/dev/null | grep -q "^\${model}[[:space:]]"; then
-                echo "Pulling \${model} model..."
-                ollama pull "\${model}" || true
-            fi
-        done
     fi
 fi
 
@@ -105,6 +105,7 @@ WorkingDirectory=/opt/${PKG_NAME}/app
 EnvironmentFile=-/etc/default/${PKG_NAME}
 Environment=CUDA_VISIBLE_DEVICES=
 Environment=TORCH_DEVICE=cpu
+Environment=HF_HOME=/opt/${PKG_NAME}/hf-cache
 ExecStart=/opt/${PKG_NAME}/app/run.sh
 Restart=always
 RestartSec=5
@@ -130,7 +131,7 @@ Section: net
 Priority: optional
 Architecture: ${PKG_ARCH}
 Maintainer: ${MAINTAINER}
-Depends: python3, python3-venv, python3-pip, ffmpeg, git, curl, build-essential, ca-certificates
+Depends: ffmpeg, git, curl, zstd, build-essential, ca-certificates
 Description: ${DESCRIPTION}
  Native CPU-only Debian package for Yvonta Cortex without Docker or CUDA.
 EOF
@@ -162,7 +163,10 @@ set -e
 
 APP_DIR="/opt/${PKG_NAME}/app"
 VENV_DIR="/opt/${PKG_NAME}/venv"
+PY_DIR="/opt/${PKG_NAME}/python"
+PYTHON_VERSION="${PYTHON_VERSION}"
 CPU_INDEX_URL="https://download.pytorch.org/whl/cpu"
+PIP_OPTS="--retries 5 --timeout 60"
 
 chown -R cortex:cortex /opt/${PKG_NAME} /var/log/${PKG_NAME}
 chown root:cortex /etc/default/${PKG_NAME}
@@ -173,42 +177,105 @@ if ! command -v ollama >/dev/null 2>&1; then
     curl -fsSL https://ollama.com/install.sh | sh || true
 fi
 
-PYTHON_BIN=""
-for candidate in python3.12 python3.11 python3; do
-    if command -v "\${candidate}" >/dev/null 2>&1; then
-        PYTHON_BIN="\$(command -v "\${candidate}")"
-        break
-    fi
-done
-
-if [[ -z "\${PYTHON_BIN}" ]]; then
-    echo "Error: No Python 3 interpreter found." >&2
+# uv provides a pinned Python independent of the distro's python3.
+# dpkg runs maintainer scripts with a restricted PATH, so use absolute paths.
+export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:\${PATH:-}"
+UV_BIN="/usr/local/bin/uv"
+if [[ ! -x "\${UV_BIN}" ]]; then
+    echo "Installing uv..."
+    curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
+fi
+if [[ ! -x "\${UV_BIN}" ]]; then
+    echo "Error: uv was not installed to \${UV_BIN}" >&2
     exit 1
 fi
 
-echo "Using Python interpreter: \${PYTHON_BIN} (\$("\${PYTHON_BIN}" --version))"
+# Keep the managed interpreter inside /opt so the cortex user can read it.
+export UV_PYTHON_INSTALL_DIR="\${PY_DIR}"
 
 rm -rf "\${VENV_DIR}"
-"\${PYTHON_BIN}" -m venv "\${VENV_DIR}"
+echo "Creating venv with Python \${PYTHON_VERSION}..."
+"\${UV_BIN}" venv --seed --python "\${PYTHON_VERSION}" "\${VENV_DIR}"
+echo "Using Python: \$("\${VENV_DIR}/bin/python" --version)"
 
-"\${VENV_DIR}/bin/pip" install --upgrade pip wheel setuptools
+# Make the interpreter and venv readable/executable by the service user.
+chown -R cortex:cortex /opt/${PKG_NAME}
+chmod -R a+rX "\${PY_DIR}"
 
-PY_MINOR="\$("\${VENV_DIR}/bin/python" -c 'import sys; print(sys.version_info.minor)')"
-PY_MAJOR="\$("\${VENV_DIR}/bin/python" -c 'import sys; print(sys.version_info.major)')"
+"\${VENV_DIR}/bin/pip" install \${PIP_OPTS} --upgrade pip wheel setuptools
 
-if [[ "\${PY_MAJOR}" -eq 3 && "\${PY_MINOR}" -lt 13 ]]; then
-    "\${VENV_DIR}/bin/pip" install "numpy==1.26.0"
-    "\${VENV_DIR}/bin/pip" install --index-url "\${CPU_INDEX_URL}" torch torchaudio
-    "\${VENV_DIR}/bin/pip" install -r "\${APP_DIR}/requirements.txt"
-    "\${VENV_DIR}/bin/pip" install --upgrade "git+https://github.com/resemble-ai/chatterbox.git"
-else
-    echo "Python \${PY_MAJOR}.\${PY_MINOR} detected; installing CPU torch/torchaudio and numpy>=2.1..."
-    "\${VENV_DIR}/bin/pip" install "numpy>=2.1"
-    "\${VENV_DIR}/bin/pip" install --index-url "\${CPU_INDEX_URL}" torch torchaudio || "\${VENV_DIR}/bin/pip" install torch torchaudio
-    grep -v -iE '^(chatterbox(-tts)?|torch|torchaudio)([=<>!~].*)?\$' "\${APP_DIR}/requirements.txt" > /tmp/cortex-cpu-reqs-filtered.txt
-    "\${VENV_DIR}/bin/pip" install -r /tmp/cortex-cpu-reqs-filtered.txt
-    rm -f /tmp/cortex-cpu-reqs-filtered.txt
-    "\${VENV_DIR}/bin/pip" install --no-deps --upgrade "git+https://github.com/resemble-ai/chatterbox.git" || true
+# CPU-only torch first, then everything else. The CPU index is also passed as
+# an extra index so a "+cpu" build wins over the CUDA build from PyPI.
+"\${VENV_DIR}/bin/pip" install \${PIP_OPTS} "numpy==1.26.0"
+"\${VENV_DIR}/bin/pip" install \${PIP_OPTS} --index-url "\${CPU_INDEX_URL}" --extra-index-url https://pypi.org/simple torch torchaudio
+"\${VENV_DIR}/bin/pip" install \${PIP_OPTS} --extra-index-url "\${CPU_INDEX_URL}" -r "\${APP_DIR}/requirements.txt"
+"\${VENV_DIR}/bin/pip" install \${PIP_OPTS} --upgrade --extra-index-url "\${CPU_INDEX_URL}" "git+https://github.com/resemble-ai/chatterbox.git"
+
+# Fail the install loudly if the TTS stack is broken, instead of at first request.
+if ! "\${VENV_DIR}/bin/python" -c "import torch, chatterbox.tts; print('torch', torch.__version__, 'cuda', torch.cuda.is_available())"; then
+    echo "Error: Chatterbox failed to import; aborting install." >&2
+    exit 1
+fi
+
+# Download the Chatterbox weights now so the service doesn't have to on first start.
+export HF_HOME="/opt/${PKG_NAME}/hf-cache"
+mkdir -p "\${HF_HOME}"
+echo "Downloading Chatterbox model weights (this can take a while)..."
+DOWNLOAD_OK=0
+for attempt in 1 2 3; do
+    if "\${VENV_DIR}/bin/python" -c "from huggingface_hub import snapshot_download; print(snapshot_download(repo_id='ResembleAI/chatterbox'))"; then
+        DOWNLOAD_OK=1
+        break
+    fi
+    echo "Model download failed (attempt \${attempt}/3), retrying..." >&2
+    sleep 5
+done
+if [[ "\${DOWNLOAD_OK}" -ne 1 ]]; then
+    echo "Error: could not download Chatterbox weights." >&2
+    exit 1
+fi
+
+OLLAMA_BASE_URL="http://127.0.0.1:11434"
+STARTED_TEMP_OLLAMA=0
+PULL_OK=0
+
+if command -v ollama >/dev/null 2>&1; then
+    if ! curl -sf "\${OLLAMA_BASE_URL}/" >/dev/null 2>&1; then
+        HOME="/opt/${PKG_NAME}" ollama serve >/var/log/${PKG_NAME}/ollama-install.log 2>&1 &
+        TEMP_OLLAMA_PID=\$!
+        STARTED_TEMP_OLLAMA=1
+        for _ in \$(seq 1 30); do
+            if curl -sf "\${OLLAMA_BASE_URL}/" >/dev/null 2>&1; then
+                break
+            fi
+            sleep 1
+        done
+    fi
+
+    if curl -sf "\${OLLAMA_BASE_URL}/" >/dev/null 2>&1; then
+        if HOME="/opt/${PKG_NAME}" ollama list 2>/dev/null | grep -q "^gemma4:e2b[[:space:]]"; then
+            PULL_OK=1
+        else
+            for attempt in 1 2 3; do
+                echo "Pulling gemma4:e2b during install (attempt \${attempt}/3)..."
+                if HOME="/opt/${PKG_NAME}" ollama pull "gemma4:e2b"; then
+                    PULL_OK=1
+                    break
+                fi
+                sleep 5
+            done
+        fi
+    fi
+
+    if [[ "\${STARTED_TEMP_OLLAMA}" -eq 1 ]]; then
+        kill "\${TEMP_OLLAMA_PID}" 2>/dev/null || true
+        wait "\${TEMP_OLLAMA_PID}" 2>/dev/null || true
+    fi
+fi
+
+if [[ "\${PULL_OK}" -ne 1 ]]; then
+    echo "Error: could not download the gemma4:e2b model (is Ollama installed and running?)." >&2
+    exit 1
 fi
 
 chown -R cortex:cortex /opt/${PKG_NAME} /var/log/${PKG_NAME}
